@@ -1,0 +1,147 @@
+diff --git a/src-tauri/src/watch_setup.rs b/src-tauri/src/watch_setup.rs
+index d8e03ae..dfc6fb9 100644
+--- a/src-tauri/src/watch_setup.rs
++++ b/src-tauri/src/watch_setup.rs
+@@ -44,6 +44,8 @@ pub struct WatchStatus {
+     name: String,
+     paired: bool,
+     developer_mode: Option<bool>,
++    watch_os_version: Option<String>,
++    legacy_watch_os: bool,
+     switch_revealed: bool,
+ }
+ 
+@@ -65,7 +67,7 @@ async fn step<T>(
+             Err(fail("err.watch_locked"))
+         }
+         Ok(Err(error)) => {
+-            tracing::warn!(target: "watch_setup", kind = %error_kind(&error), "watch step failed");
++            tracing::warn!(target: "watch_setup", step = message, kind = %error_kind(&error), "watch step failed");
+             Err(fail(message))
+         }
+         Err(_) => {
+@@ -105,6 +107,18 @@ fn developer_mode(value: &Value) -> Result<bool, AppError> {
+         .ok_or_else(|| fail("err.watch_state_unknown"))
+ }
+ 
++// Accept only a numeric version from the authenticated Watch, never infer
++// a legacy OS from an AMFI error. Unknown versions fail closed.
++fn watch_os_major(version: &str) -> Option<u32> {
++    let parts: Vec<&str> = version.split('.').collect();
++    if !(2..=3).contains(&parts.len())
++        || parts.iter().any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
++    {
++        return None;
++    }
++    parts.first()?.parse().ok()
++}
++
+ fn reveal_request() -> Dictionary {
+     let mut request = Dictionary::new();
+     // Action 0 reveals the setting. Never send enable/reboot/accept actions 1 or 2.
+@@ -282,6 +296,8 @@ pub async fn prepare_watch(
+             name: "Apple Watch".into(),
+             paired: false,
+             developer_mode: None,
++            watch_os_version: None,
++            legacy_watch_os: false,
+             switch_revealed: false,
+         });
+     }
+@@ -374,6 +390,29 @@ pub async fn prepare_watch(
+                 name: name.clone(),
+             },
+         );
++        // A watchOS 8 device predates Developer Mode. Read ProductVersion
++        // through the already authenticated and identity-checked session.
++        let version = watch_value(&mut lockdown, "ProductVersion")
++            .await
++            .and_then(|v| v.as_string().map(str::to_owned))
++            .ok_or_else(|| fail("Watch OS version unavailable; unlock and reconnect."))?;
++        let major = watch_os_major(&version)
++            .ok_or_else(|| fail("Unrecognized watchOS version; cannot determine preparation requirements."))?;
++        tracing::info!(target: "watch_setup", major, "Authenticated Watch OS version detected");
++        if major == 8 {
++            tracing::info!(target: "watch_setup", "watchOS 8: Developer Mode not applicable; installation not verified");
++            return Ok(WatchStatus {
++                name,
++                paired: true,
++                developer_mode: None,
++                watch_os_version: Some(version),
++                legacy_watch_os: true,
++                switch_revealed: false,
++            });
++        }
++        if major < 8 {
++            return Err(fail("This experimental build only handles watchOS 8 and newer."));
++        }
+         let enabled = developer_mode(
+             &step(
+                 "err.watch_dev_mode_read",
+@@ -412,6 +451,8 @@ pub async fn prepare_watch(
+             name,
+             paired: true,
+             developer_mode: Some(enabled),
++            watch_os_version: Some(version),
++            legacy_watch_os: false,
+             switch_revealed: revealed,
+         })
+     }
+@@ -428,6 +469,16 @@ mod tests {
+         assert!(single_watch(&["first".into(), "second".into()]).is_err());
+         assert_eq!(single_watch(&["only".into()]).unwrap(), "only");
+     }
++    #[test]
++    fn watch_version_is_strictly_numeric() {
++        assert_eq!(watch_os_major("8.8.1"), Some(8));
++        assert_eq!(watch_os_major("9.0"), Some(9));
++        assert_eq!(watch_os_major("27.2.1"), Some(27));
++        for invalid in ["", "8", "8.x", "8.8.", "8.8.1.0", "watchOS 8.8.1"] {
++            assert_eq!(watch_os_major(invalid), None);
++        }
++    }
++
+     #[test]
+     fn mode_is_never_inferred_from_missing_or_malformed_values() {
+         assert_eq!(developer_mode(&Value::Boolean(false)).unwrap(), false);
+diff --git a/src/App.tsx b/src/App.tsx
+index 4c21ada..fe8699a 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -17,7 +17,7 @@ import { usePlatform } from "./PlatformContext";
+ import "./App.css";
+ import "./WatchBridge.css";
+ 
+-type WatchStatus = { name: string; paired: boolean; developerMode: boolean | null; switchRevealed: boolean };
++type WatchStatus = { name: string; paired: boolean; developerMode: boolean | null; watchOsVersion: string | null; legacyWatchOs: boolean; switchRevealed: boolean };
+ type InstallState = "idle" | "validating" | "installing" | "done" | "failed";
+ const repo = "https://github.com/AdminZachary/WatchBridge";
+ const message = (error: unknown): string => localizeError(error);
+@@ -92,7 +92,7 @@ export default function App() {
+   return (
+     <main className="wb-app">
+       <header className="wb-header">
+-        <div className="wb-brand"><span className="wb-mark" aria-hidden="true"><i /></span><div><strong>WatchBridge</strong><span>{t("wb.header_sub")}</span></div></div>
++        <div className="wb-brand"><span className="wb-mark" aria-hidden="true"><i /></span><div><strong>WatchBridge Legacy (test)</strong><span>{t("wb.header_sub")}</span></div></div>
+         <div className="wb-header-right"><span className="wb-preview">v{version}</span><button onClick={() => openLink(repo)}>{t("wb.repo_link")}</button></div>
+       </header>
+       <div className="wb-layout">
+@@ -104,15 +104,15 @@ export default function App() {
+         </aside>
+         <div className="wb-main">
+           <section className="wb-card wb-step">
+-            <div className="wb-step-heading"><span className="wb-step-number">01</span><div><h2>{t("wb.s1_title")}</h2><p>{t("wb.s1_sub")}</p></div><span className={`wb-status ${watch?.developerMode === true ? "is-ready" : ""}`}>{watch?.developerMode === true ? t("wb.status_on") : t("wb.status_wait")}</span></div>
++            <div className="wb-step-heading"><span className="wb-step-number">01</span><div><h2>{t("wb.s1_title")}</h2><p>{t("wb.s1_sub")}</p></div><span className={`wb-status ${watch?.developerMode === true ? "is-ready" : ""}`}>{watch?.legacyWatchOs ? "watchOS 8 · Legacy" : watch?.developerMode === true ? t("wb.status_on") : t("wb.status_wait")}</span></div>
+             <ol className="wb-instructions"><li>{t("wb.s1_step1")}</li><li>{t("wb.s1_step2")}</li><li>{t("wb.s1_step3")}</li></ol>
+             <div className="wb-actions">
+               <button className="wb-primary" disabled={!usb || busy !== null} onClick={() => void prepare("pair")}>{busy === "pair" ? t("wb.btn_pair_busy") : t("wb.btn_pair")}</button>
+-              <button disabled={!usb || !watch?.paired || busy !== null || watch.developerMode === true} onClick={() => void prepare("reveal")}>{busy === "reveal" ? t("wb.btn_reveal_busy") : t("wb.btn_reveal")}</button>
++              <button disabled={!usb || !watch?.paired || busy !== null || watch.developerMode === true || watch.legacyWatchOs} onClick={() => void prepare("reveal")}>{busy === "reveal" ? t("wb.btn_reveal_busy") : t("wb.btn_reveal")}</button>
+               <button disabled={!usb || busy !== null} onClick={() => void prepare("check")}>{busy === "check" ? t("wb.btn_check_busy") : t("wb.btn_check")}</button>
+             </div>
+             {!usb && <p className="wb-note">{t("wb.note_usb")}</p>}
+-            {watch && <div className="wb-result" role="status"><strong>{watch.name}</strong><p>{watch.developerMode === true ? t("wb.res_on") : watch.switchRevealed ? t("wb.res_revealed") : watch.paired ? t("wb.res_paired") : t("wb.res_found")}</p></div>}
++            {watch && <div className="wb-result" role="status"><strong>{watch.name}{watch.watchOsVersion ? ` · watchOS ${watch.watchOsVersion}` : ""}</strong><p>{watch.legacyWatchOs ? t("wb.legacy_diagnostic", { defaultValue: "watchOS 8 connected. Developer Mode not applicable. Signing and installation are not yet verified." }) : watch.developerMode === true ? t("wb.res_on") : watch.switchRevealed ? t("wb.res_revealed") : watch.paired ? t("wb.res_paired") : t("wb.res_found")}</p></div>}
+             {watchError && <p className="wb-error" role="alert">{watchError}</p>}
+             <p className="wb-note">{t("wb.note_program")}</p>
+           </section>
