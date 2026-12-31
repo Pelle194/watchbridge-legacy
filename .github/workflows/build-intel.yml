@@ -1,0 +1,53 @@
+name: Build WatchBridge Legacy (Intel)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - watchbridge-legacy.patch
+      - .github/workflows/build-intel.yml
+permissions:
+  contents: read
+concurrency:
+  group: watchbridge-legacy-intel
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    steps:
+      - name: Checkout compatibility patch
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Checkout pinned upstream source
+        uses: actions/checkout@v4
+        with:
+          repository: AdminZachary/WatchBridge
+          ref: d628ef4150d7d006ba75ea63ec56293d788ef046
+          path: upstream
+          persist-credentials: false
+      - name: Apply and verify patch
+        working-directory: upstream
+        run: |
+          git apply --check ../watchbridge-legacy.patch
+          git apply ../watchbridge-legacy.patch
+          git diff --check
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream/src-tauri
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build and test Intel app
+        working-directory: upstream
+        run: bash scripts/Build-macOS.sh --build-executable
+      - name: Upload diagnostics and experimental build
+        uses: actions/upload-artifact@v4
+        with:
+          name: watchbridge-legacy-0.1-intel
+          path: upstream/artifacts/macos/*
+          if-no-files-found: error
+          retention-days: 7
