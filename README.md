@@ -9,3 +9,9 @@ The patch reads the authenticated device's ProductVersion, reports Developer Mod
 The workflow uses a standard Intel macOS runner and produces a test build. No credentials, device IDs, personal applications, or pairing files should be uploaded. No affiliation with Apple or the upstream developers; do not submit generated changes upstream.
 
 Patch contributions in this repository are offered under the MIT license to the extent applicable; existing upstream license notices remain in effect.
+
+## Legacy 0.2 (experimental)
+
+The original compatibility patch remains unchanged. Apply `watchbridge-auth-0.2.patch` after it. This tests whether identifying the interactive password exchange consistently with the actual WatchBridge app name and bundle identifier addresses Apple error -20970. It is inspired by the public investigation in [upstream PR #37](https://github.com/AdminZachary/WatchBridge/pull/37), but is deliberately limited to the two interactive request headers and matching client-provided app name. v0.1.10 already integrated portions of that PR; this is a separate, unverified experiment. Other upstream request metadata, SRP server-proof checks, 2FA, signing, provisioning and install behavior remain unchanged; no identity rotation or additional retries are introduced. A synthetic regression test checks the app metadata without making account requests.
+
+The build is not proof of successful sign-in on a real Apple Account or of watchOS installation. Do not retry repeatedly, disable account security, or upload logs containing secrets. No Apple accounts are used by CI. The artifacts expire after 7 days and are for local testing, not public release.
