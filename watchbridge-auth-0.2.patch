@@ -1,0 +1,121 @@
+diff --git a/vendor/isideload/isideload/src/auth/apple_account.rs b/vendor/isideload/isideload/src/auth/apple_account.rs
+index 8ead513..eaed5e2 100644
+--- a/vendor/isideload/isideload/src/auth/apple_account.rs
++++ b/vendor/isideload/isideload/src/auth/apple_account.rs
+@@ -30,6 +30,55 @@ use sha2::{Digest, Sha256};
+ use srp::{ClientVerifier, groups::G2048};
+ use tracing::{debug, error, info, warn};
+ 
++// The interactive login identifies this application by its actual bundle metadata.
++// Keep the password exchange and the client-provided app name consistent.
++const INTERACTIVE_APP_NAME: &str = "WatchBridge";
++const INTERACTIVE_BUNDLE_ID: &str = "io.github.adminzachary.watchbridge";
++
++fn interactive_login_headers() -> HeaderMap {
++    let mut headers = HeaderMap::new();
++    headers.insert(
++        "X-Apple-Client-App-Name",
++        HeaderValue::from_static(INTERACTIVE_APP_NAME),
++    );
++    headers.insert(
++        "X-Apple-I-Client-Bundle-Id",
++        HeaderValue::from_static(INTERACTIVE_BUNDLE_ID),
++    );
++    headers
++}
++
++fn interactive_login_cpd(data: &AnisetteData) -> Dictionary {
++    let mut cpd = data.get_client_provided_data();
++    cpd.insert(
++        "capp".into(),
++        plist::Value::String(INTERACTIVE_APP_NAME.into()),
++    );
++    cpd
++}
++
++#[cfg(test)]
++mod legacy_interactive_identity_tests {
++    use super::*;
++
++    #[test]
++    fn interactive_login_identifies_watchbridge_consistently() {
++        let headers = interactive_login_headers();
++        let data = AnisetteData::for_certificate_policy_tests();
++        let cpd = interactive_login_cpd(&data);
++        assert_eq!(headers.len(), 2);
++        assert_eq!(headers["X-Apple-Client-App-Name"], "WatchBridge");
++        assert_eq!(
++            headers["X-Apple-I-Client-Bundle-Id"],
++            "io.github.adminzachary.watchbridge"
++        );
++        assert_eq!(cpd["capp"].as_string(), Some(INTERACTIVE_APP_NAME));
++        let mut original = data.get_client_provided_data();
++        original.insert("capp".into(), plist::Value::String(INTERACTIVE_APP_NAME.into()));
++        assert_eq!(original, cpd);
++    }
++}
++
+ pub struct AppleAccount {
+     pub email: String,
+     pub spd: Option<plist::Dictionary>,
+@@ -876,7 +925,12 @@ impl AppleAccount {
+ 
+         Ok(self
+             .grandslam_client
+-            .plist_request(gs_service_url, &req1, None, self.err_429_retries)
++            .plist_request(
++                gs_service_url,
++                &req1,
++                Some(interactive_login_headers()),
++                self.err_429_retries,
++            )
+             .await
+             .context("Failed to send initial login request")?)
+     }
+@@ -890,7 +944,7 @@ impl AppleAccount {
+ 
+         let gs_service_url = self.grandslam_client.get_url("gsService")?;
+ 
+-        let mut cpd = anisette_data.get_client_provided_data();
++        let mut cpd = interactive_login_cpd(&anisette_data);
+ 
+         let srp_client = srp::Client::<G2048, Sha256>::new_with_options(false);
+         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
+@@ -903,12 +957,12 @@ impl AppleAccount {
+         // Only an explicit sync challenge can trigger this single retry.
+         if let Some(sim) = resync::challenge(&raw) {
+             tracing::info!(target: "watchbridge_auth", "Anisette resync requested");
+-            cpd = self
++            let resynced = self
+                 .anisette_generator
+                 .resync(&sim)
+                 .await
+-                .context("Anisette resync failed")?
+-                .get_client_provided_data();
++                .context("Anisette resync failed")?;
++            cpd = interactive_login_cpd(&resynced);
+             raw = self
+                 .send_init_request(&gs_service_url, &cpd, &a_pub)
+                 .await
+@@ -977,7 +1031,7 @@ impl AppleAccount {
+ 
+         debug!("Sending proof login request");
+ 
+-        let mut proof_headers = HeaderMap::new();
++        let mut proof_headers = interactive_login_headers();
+         proof_headers.insert("Connection", HeaderValue::from_static("close"));
+ 
+         let response2 = self
+diff --git a/src/App.tsx b/src/App.tsx
+index fe8699a..d6b82d7 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -92,7 +92,7 @@ export default function App() {
+   return (
+     <main className="wb-app">
+       <header className="wb-header">
+-        <div className="wb-brand"><span className="wb-mark" aria-hidden="true"><i /></span><div><strong>WatchBridge Legacy (test)</strong><span>{t("wb.header_sub")}</span></div></div>
++        <div className="wb-brand"><span className="wb-mark" aria-hidden="true"><i /></span><div><strong>WatchBridge Legacy 0.2 (test)</strong><span>{t("wb.header_sub")}</span></div></div>
+         <div className="wb-header-right"><span className="wb-preview">v{version}</span><button onClick={() => openLink(repo)}>{t("wb.repo_link")}</button></div>
+       </header>
+       <div className="wb-layout">
