@@ -1,0 +1,198 @@
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 158c729..77f1dc2 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -140,6 +140,7 @@ pub fn run() {
+             watch_setup::prepare_watch,
+             sideload_operation,
+             sideload::watch_sideload_operation,
++            sideload::phone_sideload_operation,
+             renew_wifi,
+             manual_wifi::check_wifi_connection,
+             wifi_pairing::repair_wifi_pairing,
+diff --git a/src-tauri/src/sideload.rs b/src-tauri/src/sideload.rs
+index ef59668..d02f8e0 100644
+--- a/src-tauri/src/sideload.rs
++++ b/src-tauri/src/sideload.rs
+@@ -381,6 +381,53 @@ pub async fn watch_sideload_operation(
+     Ok(())
+ }
+ 
++/// Manual phone-only install. Reject companion packages before any signing.
++#[tauri::command]
++pub async fn phone_sideload_operation(
++    window: Window,
++    device_state: State<'_, DeviceInfoMutex>,
++    sideloader_state: State<'_, SideloaderMutex>,
++    operation: State<'_, crate::wifi_pairing::PairingOperation>,
++    app_path: String,
++    expected_phone: String,
++) -> Result<(), AppError> {
++    let _selection = operation.try_lock()
++        .map_err(|_| AppError::Misc("err.device_busy".into()))?;
++    {
++        let device = device_state.lock().unwrap();
++        if !device.as_ref().is_some_and(|d| d.info.udid == expected_phone) {
++            return Err(AppError::Misc("Selected iPhone changed; choose it again.".into()));
++        }
++    }
++    let directory = window.app_handle().path().app_data_dir()
++        .map_err(|_| AppError::Misc("err.app_data_dir".into()))?;
++    let original = crate::manual_wifi::Original::retain(std::path::Path::new(&app_path), &directory)?;
++    require_phone_only(original.has_watch())?;
++    Box::pin(sideload_with_report(
++        window.app_handle(), device_state, sideloader_state,
++        original.path().to_string_lossy().into_owned(), false,
++        &mut RenewalReport::default(), &|_| {},
++    )).await?;
++    Ok(())
++}
++
++fn require_phone_only(has_watch: bool) -> Result<(), AppError> {
++    if has_watch {
++        Err(AppError::Misc("This IPA contains an Apple Watch companion. Use the Apple Watch tab.".into()))
++    } else {
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod legacy_phone_tests {
++    #[test]
++    fn companion_packages_are_rejected_before_phone_signing() {
++        assert!(super::require_phone_only(true).is_err());
++        assert!(super::require_phone_only(false).is_ok());
++    }
++}
++
+ fn require_companion(has_watch: bool) -> Result<(), AppError> {
+     if has_watch { Ok(()) } else { Err(AppError::Misc("err.install_no_watch_app".into())) }
+ }
+diff --git a/src/App.tsx b/src/App.tsx
+index 44a5869..f12d820 100644
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -14,6 +14,7 @@ import { Certificates } from "./pages/Certificates";
+ import { Settings } from "./pages/Settings";
+ import { InstallProgress, validProgress, type InstallProgressUpdate } from "./components/InstallProgress";
+ import { usePlatform } from "./PlatformContext";
++import { RenewalSetups } from "./components/RenewalSetups";
+ import "./App.css";
+ import "./WatchBridge.css";
+ 
+@@ -23,6 +24,8 @@ const repo = "https://github.com/AdminZachary/WatchBridge";
+ const message = (error: unknown): string => localizeError(error);
+ 
+ export default function App() {
++  const [mode, setMode] = useState<"watch" | "phone">("watch");
++  const [phoneBusy, setPhoneBusy] = useState(false);
+   const [account, setAccount] = useState<string | null>(null);
+   const [device, setDevice] = useState<DeviceInfo | null>(null);
+   const [watch, setWatch] = useState<WatchStatus | null>(null);
+@@ -87,22 +90,41 @@ export default function App() {
+     finally { activeInstall.current = null; unlisten?.(); inFlight.current = false; setBusy(null); }
+   };
+ 
++  const installPhoneOnce = async () => {
++    if (!device || !account) throw "Seleziona un iPhone e accedi al tuo account.";
++    const appPath = await openFileDialog({ multiple: false, filters: [{ name: "IPA", extensions: ["ipa"] }] });
++    if (typeof appPath !== "string") return;
++    await invoke("phone_sideload_operation", { appPath, expectedPhone: device.udid });
++    toast.success("Installazione iPhone completata. Apri l'app sul telefono per verificarla.");
++  };
+   const usb = device?.connectionType === "USB" && !device.networkAddress;
+   const openLink = (url: string) => { void openUrl(url).catch(() => toast.error(t("wb.open_link_failed"))); };
+   return (
+     <main className="wb-app">
+       <header className="wb-header">
+-        <div className="wb-brand"><span className="wb-mark" aria-hidden="true"><i /></span><div><strong>WatchBridge Legacy 0.3 (test)</strong><span>{t("wb.header_sub")}</span></div></div>
++        <div className="wb-brand"><span className="wb-mark" aria-hidden="true"><i /></span><div><strong>WatchBridge Legacy 0.4 (test)</strong><span>{t("wb.header_sub")}</span></div></div>
+         <div className="wb-header-right"><span className="wb-preview">v{version}</span><button onClick={() => openLink(repo)}>{t("wb.repo_link")}</button></div>
+       </header>
+       <div className="wb-layout">
+         <aside className="wb-sidebar">
+-          <div className="wb-intro"><span className="wb-eyebrow">{t("wb.eyebrow")}</span><h1><Trans i18nKey="wb.headline" /></h1><p>{t("wb.intro")}</p></div>
+-          <fieldset disabled={busy !== null} className="wb-card wb-device"><Device selectedDevice={device} setSelectedDevice={setDevice} registerRefresh={registerRefresh} /></fieldset>
+-          <fieldset disabled={busy !== null} className="wb-card"><AppleID loggedInAs={account} setLoggedInAs={setAccount} noKeyringAvailable={noKeyring} /></fieldset>
++          <div className="wb-intro"><h1>iPhone &amp; Apple Watch</h1><p>Un programma per installare e rinnovare le tue app.</p></div>
++          <fieldset disabled={busy !== null || phoneBusy} className="wb-card wb-device"><Device selectedDevice={device} setSelectedDevice={setDevice} registerRefresh={registerRefresh} /></fieldset>
++          <fieldset disabled={busy !== null || phoneBusy} className="wb-card"><AppleID loggedInAs={account} setLoggedInAs={setAccount} noKeyringAvailable={noKeyring} /></fieldset>
+           <p className="wb-sidebar-note">{t("wb.sidebar_note")}</p>
+         </aside>
+         <div className="wb-main">
++          <section className="wb-card wb-step">
++            <div className="wb-actions" role="group" aria-label="Tipo di dispositivo">
++              <button className={mode === "phone" ? "wb-primary" : ""} aria-pressed={mode === "phone"} disabled={busy !== null || phoneBusy} onClick={() => { setAdvanced(false); setMode("phone"); }}>iPhone</button>
++              <button className={mode === "watch" ? "wb-primary" : ""} aria-pressed={mode === "watch"} disabled={busy !== null || phoneBusy} onClick={() => { setAdvanced(false); setMode("watch"); }}>Apple Watch</button>
++            </div>
++            <p className="wb-note">iPhone: rinnovo automatico via Wi-Fi in prova. Apple Watch: installazione e rinnovo manuali; il rinnovo automatico Watch non è disponibile.</p>
++          </section>
++          {mode === "phone" ? <section className="wb-card wb-step">
++            <p className="wb-note">Solo IPA per iPhone senza app Watch incorporata. Conserva il file originale. Per il rinnovo automatico lascia il Mac acceso, WatchBridge in esecuzione e iPhone raggiungibile sulla stessa rete Wi-Fi. Non revocare certificati senza verificarne l'uso.</p>
++            {noKeyring ? <p className="wb-error" role="alert">Portachiavi non disponibile: la gestione iPhone è sospesa. Ripristina il Portachiavi prima di continuare.</p> :
++              <RenewalSetups device={device} account={account} installOnce={installPhoneOnce} onBusyChange={setPhoneBusy} />}
++          </section> : <>
+           <section className="wb-card wb-step">
+             <div className="wb-step-heading"><span className="wb-step-number">01</span><div><h2>{t("wb.s1_title")}</h2><p>{t("wb.s1_sub")}</p></div><span className={`wb-status ${watch?.developerMode === true ? "is-ready" : ""}`}>{watch?.legacyWatchOs ? "watchOS 8 · Legacy" : watch?.developerMode === true ? t("wb.status_on") : t("wb.status_wait")}</span></div>
+             <ol className="wb-instructions"><li>{t("wb.s1_step1")}</li><li>{t("wb.s1_step2")}</li><li>{t("wb.s1_step3")}</li></ol>
+@@ -127,8 +149,9 @@ export default function App() {
+             {installError && <p className="wb-error" role="alert">{installError}</p>}
+             <details className="wb-details"><summary>{t("wb.usb_fail_summary")}</summary><p>{t("wb.usb_fail_body")}</p></details>
+           </section>
+-          <div className="wb-tools"><button disabled={!account || busy !== null} onClick={() => setCertificates(true)}>{t("wb.btn_certs")}</button><button disabled={busy !== null} onClick={() => setAdvanced(!advanced)}>{advanced ? t("wb.btn_settings_hide") : t("wb.btn_settings")}</button></div>
+-          {advanced && <Settings ensureSelectedDevice={() => Boolean(device)} setSelectedDevice={setDevice} platform={platform} shortcutLabel={(mac, windows) => platform === "mac" ? mac : windows} checkKeyring={checkKeyring} />}
++          </>}
++          <div className="wb-tools"><button disabled={!account || busy !== null || phoneBusy} onClick={() => setCertificates(true)}>{t("wb.btn_certs")}</button><button disabled={busy !== null || phoneBusy} onClick={() => setAdvanced(!advanced)}>{advanced ? t("wb.btn_settings_hide") : t("wb.btn_settings")}</button></div>
++          {advanced && !phoneBusy && <Settings ensureSelectedDevice={() => Boolean(device)} setSelectedDevice={setDevice} platform={platform} shortcutLabel={(mac, windows) => platform === "mac" ? mac : windows} checkKeyring={checkKeyring} />}
+           <footer className="wb-attribution"><Trans i18nKey="wb.footer" components={{ l1: <button onClick={() => openLink("https://github.com/nab138/iloader")} />, l2: <button onClick={() => openLink("https://github.com/AndreySemjonov/iloader")} />, l3: <button onClick={() => openLink("https://github.com/oacevedo/xtool/tree/feat/experimental-watchos")} /> }} /></footer>
+         </div>
+       </div>
+diff --git a/src/components/RenewalSetups.tsx b/src/components/RenewalSetups.tsx
+index aa310ac..aa82fe8 100644
+--- a/src/components/RenewalSetups.tsx
++++ b/src/components/RenewalSetups.tsx
+@@ -25,7 +25,7 @@ type DesktopStatus = { preferences: { closeToTray: boolean }; notice: string | n
+ type StartupStatus = { available: boolean; enabled: boolean; verified: boolean; canEnable: boolean; canDisable: boolean; notice: string | null };
+ type ActionResult = { id: string; reused: boolean; enabled: boolean };
+ 
+-export function RenewalSetups({ device, account, installOnce }: { device: DeviceInfo | null; account: string | null; installOnce: () => Promise<void> }) {
++export function RenewalSetups({ device, account, installOnce, onBusyChange }: { device: DeviceInfo | null; account: string | null; installOnce: () => Promise<void>; onBusyChange?: (busy: boolean) => void }) {
+   const { t } = useTranslation();
+   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
+   const [host, setHost] = useState<HostStatus | null>(null);
+@@ -41,6 +41,7 @@ export function RenewalSetups({ device, account, installOnce }: { device: Device
+   const [troubleshooting, setTroubleshooting] = useState(false);
+   const [anisetteServer] = useAnisetteServer();
+   const anisetteUrl = /^https?:\/\//i.test(anisetteServer) ? anisetteServer : `https://${anisetteServer}`;
++  const actionRunning = useRef(false);
+   const request = useRef(0);
+   const mounted = useRef(true);
+   const date = (value: number | null) => value === null ? t("apps.unknown") : new Date(value * 1000).toLocaleString();
+@@ -72,11 +73,17 @@ export function RenewalSetups({ device, account, installOnce }: { device: Device
+     return () => { mounted.current = false; request.current += 1; void changed.then(stop => stop()); };
+   }, [refresh]);
+   const act = async (action: () => Promise<unknown>, control = false) => {
++    if (actionRunning.current) return;
++    actionRunning.current = true;
++    onBusyChange?.(true);
+     const setWorking = control ? setControlBusy : setBusy;
+     setWorking(true); setError(null); setMessage(null);
+     try { await action(); }
+     catch (value) { if (mounted.current) setError(failure(value)); }
+-    finally { if (mounted.current) { await refresh(); setWorking(false); } }
++    finally {
++      try { if (mounted.current) { await refresh(); setWorking(false); } }
++      finally { actionRunning.current = false; onBusyChange?.(false); }
++    }
+   };
+   const chooseIpa = async () => {
+     const path = await open({ multiple: false, filters: [{ name: "IPA", extensions: ["ipa"] }] });
+@@ -104,7 +111,7 @@ export function RenewalSetups({ device, account, installOnce }: { device: Device
+     : !host?.available || !host.settings.optedIn || host.settings.paused || host.exitPending ? "global_paused"
+     : safeWaiting(setup) ? setup.nextAttempt !== null ? "waiting" : "attention" : "enabled";
+   const closeMenu = (button: HTMLButtonElement) => button.closest("details")?.removeAttribute("open");
+-  const disabled = busy || host?.exitPending || !host?.available;
++  const disabled = busy || controlBusy || host?.exitPending || !host?.available;
+ 
+   return <div className="renewal-setups managed-apps">
+     <div className="managed-header">
