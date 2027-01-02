@@ -1,16 +1,17 @@
-name: Build WatchBridge Legacy (Intel)
+name: Build WatchBridge Legacy 0.4 (Intel)
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: [legacy-0.4]
     paths:
       - watchbridge-legacy.patch
       - watchbridge-auth-0.3.patch
+      - watchbridge-unified-0.4.patch
       - .github/workflows/build-intel.yml
 permissions:
   contents: read
 concurrency:
-  group: watchbridge-legacy-intel
+  group: watchbridge-legacy-0.4-intel
   cancel-in-progress: true
 jobs:
   build:
@@ -35,6 +36,8 @@ jobs:
           git apply ../watchbridge-legacy.patch
           git apply --check ../watchbridge-auth-0.3.patch
           git apply ../watchbridge-auth-0.3.patch
+          git apply --check ../watchbridge-unified-0.4.patch
+          git apply ../watchbridge-unified-0.4.patch
           git diff --check
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -50,7 +53,7 @@ jobs:
       - name: Upload diagnostics and experimental build
         uses: actions/upload-artifact@v4
         with:
-          name: watchbridge-legacy-0.3-intel
+          name: watchbridge-legacy-0.4-intel
           path: upstream/artifacts/macos/*
           if-no-files-found: error
           retention-days: 7
